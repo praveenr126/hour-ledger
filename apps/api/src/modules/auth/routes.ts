@@ -425,6 +425,7 @@ export async function registerAuthRoutes(
           id: string;
           phone: string;
           role: string;
+          app_role: string | null;
           status: string;
           trust_score: number;
           trust_level: number;
@@ -437,7 +438,7 @@ export async function registerAuthRoutes(
            ON CONFLICT (phone) DO UPDATE
              SET firebase_uid = COALESCE(users.firebase_uid, EXCLUDED.firebase_uid),
                  updated_at = now()
-           RETURNING id, phone, role, status, trust_score, trust_level, is_18_verified, avg_rating::text, rating_count`,
+           RETURNING id, phone, role, app_role, status, trust_score, trust_level, is_18_verified, avg_rating::text, rating_count`,
           [phone, decoded.uid]
         );
         const u = upserted.rows[0];
@@ -463,7 +464,9 @@ export async function registerAuthRoutes(
         user: {
           id: user.id,
           phone: user.phone,
-          role: user.role,
+          role: user.app_role,
+          app_role: user.app_role,
+          account_role: user.role,
           status: user.status,
           trust_score: user.trust_score,
           trust_level: user.trust_level,
@@ -481,6 +484,7 @@ export async function registerAuthRoutes(
       id: string;
       phone: string;
       role: string;
+      app_role: string | null;
       status: string;
       verified_name: string | null;
       age_verified_at: Date | null;
@@ -496,7 +500,7 @@ export async function registerAuthRoutes(
       locality: string;
       balance_paise: string;
     }>(
-      `SELECT u.id, u.phone, u.role, u.status, u.verified_name, u.age_verified_at,
+      `SELECT u.id, u.phone, u.role, u.app_role, u.status, u.verified_name, u.age_verified_at,
               u.id_type, u.id_last4,
               u.is_18_verified, u.trust_level, u.trust_score, u.cancellation_count,
               u.avg_rating::text, u.rating_count, u.responsiveness_score, u.locality,
@@ -516,7 +520,9 @@ export async function registerAuthRoutes(
     return reply.code(200).send({
       id: row.id,
       phone: row.phone,
-      role: row.role,
+      role: row.app_role,
+      app_role: row.app_role,
+      account_role: row.role,
       status: row.status,
       verified_name: row.verified_name,
       age_verified: verified,

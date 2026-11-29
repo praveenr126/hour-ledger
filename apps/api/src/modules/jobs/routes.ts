@@ -23,6 +23,7 @@ interface CreateJobBody {
   is_urgent?: boolean;
   scheduled_at?: string;
   start_at?: string;
+  end_at?: string;
   locality?: string;
   lat?: number;
   lng?: number;
@@ -71,6 +72,7 @@ export async function registerJobRoutes(
             is_urgent: { type: 'boolean' },
             scheduled_at: { type: 'string', format: 'date-time' },
             start_at: { type: 'string', format: 'date-time' },
+            end_at: { type: 'string', format: 'date-time' },
             locality: { type: 'string', maxLength: 250 },
             lat: { type: 'number', minimum: -90, maximum: 90 },
             lng: { type: 'number', minimum: -180, maximum: 180 },
@@ -103,6 +105,11 @@ export async function registerJobRoutes(
       const startDate = new Date(rawStart);
       if (Number.isNaN(startDate.getTime())) {
         return reply.code(400).send({ error: 'INVALID_START_AT', message: 'Invalid scheduled_at/start_at timestamp' });
+      }
+      const multMs = payType === 'WEEKLY' ? 7 * 24 * 3600_000 : (payType === 'DAILY' ? 24 * 3600_000 : 3600_000);
+      const endDate = body.end_at ? new Date(body.end_at) : new Date(startDate.getTime() + duration * multMs);
+      if (Number.isNaN(endDate.getTime()) || endDate.getTime() <= startDate.getTime()) {
+        return reply.code(400).send({ error: 'INVALID_END_AT', message: 'End time must be after start time' });
       }
 
       const outcome = await withTransaction(pool, async (client) => {
@@ -154,11 +161,11 @@ export async function registerJobRoutes(
           `INSERT INTO jobs (
              poster_id, title, description, checklist,
              hourly_rate_paise, hours, pay_type, rate_paise, duration,
-             headcount_needed, hired_count, is_urgent, scheduled_at, locality,
+             headcount_needed, hired_count, is_urgent, scheduled_at, end_at, locality,
              lat, lng, radius_m, address_text, start_at
            )
-           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, 0, $11, $12::timestamptz, $13, $14, $15, $16, $17, $12::timestamptz)
-           RETURNING id, status, hourly_rate_paise, hours, start_at, created_at`,
+           VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, 0, $11, $12::timestamptz, $13::timestamptz, $14, $15, $16, $17, $18, $12::timestamptz)
+           RETURNING id, status, hourly_rate_paise, hours, start_at, end_at, created_at`,
           [
             userId,
             body.title.trim(),
@@ -172,6 +179,7 @@ export async function registerJobRoutes(
             headcountNeeded,
             isUrgent,
             startDate.toISOString(),
+            endDate.toISOString(),
             locality,
             body.lat ?? 0,
             body.lng ?? 0,
@@ -225,6 +233,7 @@ export async function registerJobRoutes(
         address_text: addressText,
         scheduled_at: outcome.job.start_at.toISOString(),
         start_at: outcome.job.start_at.toISOString(),
+        end_at: endDate.toISOString(),
         status: outcome.job.status,
         created_at: outcome.job.created_at.toISOString()
       });
@@ -488,6 +497,7 @@ export async function registerJobRoutes(
                  j.hourly_rate_paise, COALESCE(j.duration, j.hours) AS duration, j.hours,
                  j.headcount_needed, j.hired_count, j.is_urgent,
                  COALESCE(j.scheduled_at, j.start_at) AS scheduled_at,
+                 COALESCE(j.end_at, COALESCE(j.scheduled_at, j.start_at) + (COALESCE(j.duration, j.hours) || ' hours')::interval) AS end_at,
                  COALESCE(NULLIF(j.locality, ''), j.address_text) AS locality,
                  j.lat, j.lng, j.radius_m, j.address_text, j.start_at, j.status,
                  (sj.user_id IS NOT NULL) AS is_saved,
@@ -525,6 +535,7 @@ export async function registerJobRoutes(
         radius_m: number;
         address_text: string;
         start_at: Date;
+        end_at: Date;
         status: string;
         is_saved: boolean;
         distance_m: number | null;
@@ -562,6 +573,7 @@ export async function registerJobRoutes(
             address_text: r.address_text,
             scheduled_at: r.scheduled_at.toISOString(),
             start_at: r.start_at.toISOString(),
+            end_at: r.end_at.toISOString(),
             status: r.status,
             is_saved: r.is_saved,
             distance_m: distM,
@@ -993,6 +1005,26 @@ export async function registerJobRoutes(
               status: 403,
               error: 'VERIFICATION_REQUIRED',
               message: 'Complete 18+ verification before applying to jobs'
+            };
+          }
+
+          // Block applying while worker has an active/in-progress shift not yet completed
+          const activeShiftRes = await client.query<{ id: string; title: string; status: string }>(
+            `SELECT j.id, j.title, j.status
+               FROM applications a
+               JOIN jobs j ON j.id = a.job_id
+              WHERE a.worker_id = $1
+                AND a.status = 'accepted'
+                AND j.status IN ('IN_PROGRESS', 'AWAITING_APPROVAL')
+              LIMIT 1`,
+            [workerId]
+          );
+          if (activeShiftRes.rowCount && activeShiftRes.rows[0]) {
+            return {
+              ok: false as const,
+              status: 409,
+              error: 'ACTIVE_SHIFT_IN_PROGRESS',
+              message: `Finish and check out of "${activeShiftRes.rows[0].title}" before applying to another shift`
             };
           }
 

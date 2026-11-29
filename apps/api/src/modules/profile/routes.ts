@@ -307,4 +307,60 @@ export async function registerProfileRoutes(
       return reply.code(200).send(res.rows[0]);
     }
   );
+
+  // PATCH /v1/users/me (set SEEKER | POSTER role and/or update profile details)
+  app.patch<{ Body: { role?: 'SEEKER' | 'POSTER'; verified_name?: string; locality?: string } }>(
+    '/users/me',
+    {
+      preHandler: [authenticate],
+      schema: {
+        body: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            role: { type: 'string', enum: ['SEEKER', 'POSTER'] },
+            verified_name: { type: 'string', minLength: 2, maxLength: 100 },
+            locality: { type: 'string', maxLength: 250 }
+          }
+        }
+      }
+    },
+    async (req, reply) => {
+      const { role, verified_name, locality } = req.body;
+      const res = await pool.query<{
+        id: string;
+        phone: string;
+        app_role: string | null;
+        verified_name: string | null;
+        locality: string;
+        is_18_verified: boolean;
+        trust_score: number;
+        trust_level: number;
+      }>(
+        `UPDATE users
+            SET app_role = COALESCE($2, app_role),
+                verified_name = COALESCE($3, verified_name),
+                locality = COALESCE($4, locality),
+                updated_at = now()
+          WHERE id = $1
+         RETURNING id, phone, app_role, verified_name, locality, is_18_verified, trust_score, trust_level`,
+        [req.user.sub, role ?? null, verified_name?.trim() ?? null, locality?.trim() ?? null]
+      );
+      if (res.rowCount === 0) {
+        return reply.code(404).send({ error: 'USER_NOT_FOUND', message: 'User not found' });
+      }
+      const u = res.rows[0];
+      return reply.code(200).send({
+        id: u.id,
+        phone: u.phone,
+        role: u.app_role,
+        app_role: u.app_role,
+        verified_name: u.verified_name,
+        locality: u.locality,
+        is_18_verified: u.is_18_verified,
+        trust_score: u.trust_score,
+        trust_level: u.trust_level
+      });
+    }
+  );
 }

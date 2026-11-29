@@ -84,20 +84,26 @@ export async function registerShiftRoutes(
         }
         const workerId = acceptedRes.rows[0].worker_id;
 
-        const existingShift = await client.query<{ checkin_nonce: string }>(
-          `SELECT checkin_nonce FROM job_shifts WHERE job_id = $1 FOR UPDATE`,
+        const existingShift = await client.query<{ checkin_nonce: string; checkin_otp: string | null }>(
+          `SELECT checkin_nonce, checkin_otp FROM job_shifts WHERE job_id = $1 FOR UPDATE`,
           [jobId]
         );
 
         let nonce: string;
+        let checkinOtp: string;
         if (existingShift.rowCount && existingShift.rows[0]) {
           nonce = existingShift.rows[0].checkin_nonce;
+          checkinOtp = existingShift.rows[0].checkin_otp ?? String(crypto.randomInt(100000, 999999));
+          if (!existingShift.rows[0].checkin_otp) {
+            await client.query(`UPDATE job_shifts SET checkin_otp = $2 WHERE job_id = $1`, [jobId, checkinOtp]);
+          }
         } else {
           nonce = generateCheckinNonce();
+          checkinOtp = String(crypto.randomInt(100000, 999999));
           await client.query(
-            `INSERT INTO job_shifts (job_id, worker_id, checkin_nonce)
-             VALUES ($1, $2, $3)`,
-            [jobId, workerId, nonce]
+            `INSERT INTO job_shifts (job_id, worker_id, checkin_nonce, checkin_otp)
+             VALUES ($1, $2, $3, $4)`,
+            [jobId, workerId, nonce, checkinOtp]
           );
         }
 
@@ -108,7 +114,7 @@ export async function registerShiftRoutes(
           nonce
         });
 
-        return { ok: true as const, workerId, qr };
+        return { ok: true as const, workerId, qr, checkinOtp };
       });
 
       if (!outcome.ok) {
@@ -119,15 +125,16 @@ export async function registerShiftRoutes(
         job_id: jobId,
         worker_id: outcome.workerId,
         qr_payload: outcome.qr.qrPayload,
+        checkin_otp: outcome.checkinOtp,
         expires_in_seconds: outcome.qr.expiresInSeconds
       });
     }
   );
 
-  // POST /v1/jobs/:id/checkin (worker scans QR + verifies GPS within radius_m; FILLED -> IN_PROGRESS)
+  // POST /v1/jobs/:id/checkin (worker scans QR OR enters 6-digit OTP; FILLED -> IN_PROGRESS)
   app.post<{
     Params: { id: string };
-    Body: { qr_payload: string; lat?: number; lng?: number };
+    Body: { qr_payload?: string; otp?: string; lat?: number; lng?: number };
   }>(
     '/jobs/:id/checkin',
     {
@@ -140,10 +147,10 @@ export async function registerShiftRoutes(
         },
         body: {
           type: 'object',
-          required: ['qr_payload'],
           additionalProperties: false,
           properties: {
             qr_payload: { type: 'string', minLength: 10, maxLength: 512 },
+            otp: { type: 'string', pattern: '^\\d{6}$' },
             lat: { type: 'number', minimum: -90, maximum: 90 },
             lng: { type: 'number', minimum: -180, maximum: 180 }
           }
@@ -153,7 +160,10 @@ export async function registerShiftRoutes(
     async (req, reply) => {
       const workerId = req.user.sub;
       const jobId = req.params.id;
-      const { qr_payload, lat = 0, lng = 0 } = req.body;
+      const { qr_payload, otp, lat = 0, lng = 0 } = req.body;
+      if (!qr_payload && !otp) {
+        return reply.code(400).send({ error: 'MISSING_CHECKIN_PROOF', message: 'Provide qr_payload or 6-digit otp' });
+      }
 
       const outcome = await withTransaction(pool, async (client) => {
         const jobRes = await client.query<{
@@ -188,8 +198,9 @@ export async function registerShiftRoutes(
         const shiftRes = await client.query<{
           worker_id: string;
           checkin_nonce: string;
+          checkin_otp: string | null;
         }>(
-          `SELECT worker_id, checkin_nonce
+          `SELECT worker_id, checkin_nonce, checkin_otp
              FROM job_shifts
             WHERE job_id = $1
               FOR UPDATE`,
@@ -201,7 +212,7 @@ export async function registerShiftRoutes(
             ok: false as const,
             status: 400,
             error: 'QR_NOT_INITIALIZED',
-            message: 'Poster has not generated the check-in QR yet'
+            message: 'Poster has not generated the check-in QR/OTP yet'
           };
         }
 
@@ -215,21 +226,32 @@ export async function registerShiftRoutes(
           };
         }
 
-        const qrCheck = verifyCheckinQrPayload({
-          rawPayload: qr_payload,
-          secret: config.jwtSecret,
-          expectedJobId: jobId,
-          workerId,
-          nonce: shift.checkin_nonce
-        });
+        if (otp) {
+          if (!shift.checkin_otp || shift.checkin_otp !== otp) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'INVALID_CHECKIN_OTP',
+              message: 'Invalid 6-digit check-in OTP'
+            };
+          }
+        } else {
+          const qrCheck = verifyCheckinQrPayload({
+            rawPayload: qr_payload ?? '',
+            secret: config.jwtSecret,
+            expectedJobId: jobId,
+            workerId,
+            nonce: shift.checkin_nonce
+          });
 
-        if (!qrCheck.valid) {
-          return {
-            ok: false as const,
-            status: 400,
-            error: 'INVALID_CHECKIN_QR',
-            message: qrCheck.reason
-          };
+          if (!qrCheck.valid) {
+            return {
+              ok: false as const,
+              status: 400,
+              error: 'INVALID_CHECKIN_QR',
+              message: qrCheck.reason
+            };
+          }
         }
 
         const distanceM = haversineDistanceMeters(lat, lng, job.lat, job.lng);
@@ -376,8 +398,63 @@ export async function registerShiftRoutes(
     }
   );
 
-  // POST /v1/jobs/:id/checkout (worker clocks out; IN_PROGRESS -> AWAITING_APPROVAL)
-  app.post<{ Params: { id: string } }>(
+  // GET /v1/jobs/:id/checkout-otp (poster generates 6-digit checkout OTP + QR for IN_PROGRESS job)
+  app.get<{ Params: { id: string } }>(
+    '/jobs/:id/checkout-otp',
+    {
+      preHandler: [authenticate],
+      schema: {
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', pattern: UUID_PATTERN } }
+        }
+      }
+    },
+    async (req, reply) => {
+      const posterId = req.user.sub;
+      const jobId = req.params.id;
+      const jobRes = await pool.query<{ poster_id: string; status: string }>(
+        `SELECT poster_id, status FROM jobs WHERE id = $1`,
+        [jobId]
+      );
+      if (jobRes.rowCount === 0) {
+        return reply.code(404).send({ error: 'JOB_NOT_FOUND', message: 'Job not found' });
+      }
+      if (jobRes.rows[0].poster_id !== posterId) {
+        return reply.code(403).send({ error: 'FORBIDDEN', message: 'Only the poster can view checkout OTP' });
+      }
+      if (jobRes.rows[0].status !== 'IN_PROGRESS') {
+        return reply.code(409).send({ error: 'INVALID_JOB_STATUS', message: `Checkout OTP requires IN_PROGRESS (current: ${jobRes.rows[0].status})` });
+      }
+      const shiftRes = await pool.query<{ worker_id: string; checkin_nonce: string; checkout_otp: string | null }>(
+        `SELECT worker_id, checkin_nonce, checkout_otp FROM job_shifts WHERE job_id = $1`,
+        [jobId]
+      );
+      if (shiftRes.rowCount === 0) {
+        return reply.code(409).send({ error: 'SHIFT_NOT_FOUND', message: 'Shift record missing' });
+      }
+      let checkoutOtp = shiftRes.rows[0].checkout_otp;
+      if (!checkoutOtp) {
+        checkoutOtp = String(crypto.randomInt(100000, 999999));
+        await pool.query(`UPDATE job_shifts SET checkout_otp = $2 WHERE job_id = $1`, [jobId, checkoutOtp]);
+      }
+      const qr = buildCheckinQrPayload({
+        secret: config.jwtSecret,
+        jobId,
+        workerId: shiftRes.rows[0].worker_id,
+        nonce: shiftRes.rows[0].checkin_nonce
+      });
+      return reply.code(200).send({
+        job_id: jobId,
+        checkout_otp: checkoutOtp,
+        qr_payload: qr.qrPayload
+      });
+    }
+  );
+
+  // POST /v1/jobs/:id/checkout (worker clocks out; optional otp or qr_payload; IN_PROGRESS -> AWAITING_APPROVAL)
+  app.post<{ Params: { id: string }; Body?: { otp?: string; qr_payload?: string } }>(
     '/jobs/:id/checkout',
     {
       preHandler: [authenticate],
@@ -392,6 +469,8 @@ export async function registerShiftRoutes(
     async (req, reply) => {
       const workerId = req.user.sub;
       const jobId = req.params.id;
+      const providedOtp = req.body?.otp?.trim();
+      const providedQr = req.body?.qr_payload?.trim();
 
       const outcome = await withTransaction(pool, async (client) => {
         const jobRes = await client.query<{
@@ -424,9 +503,11 @@ export async function registerShiftRoutes(
         const shiftRes = await client.query<{
           worker_id: string;
           checked_in_at: Date | null;
+          checkin_nonce: string;
+          checkout_otp: string | null;
           elapsed_minutes: number;
         }>(
-          `SELECT worker_id, checked_in_at,
+          `SELECT worker_id, checked_in_at, checkin_nonce, checkout_otp,
                   GREATEST(1, ROUND(EXTRACT(EPOCH FROM (now() - checked_in_at)) / 60.0))::integer AS elapsed_minutes
              FROM job_shifts
             WHERE job_id = $1
@@ -439,6 +520,22 @@ export async function registerShiftRoutes(
         }
         if (!shiftRes.rows[0].checked_in_at) {
           return { ok: false as const, status: 409, error: 'NOT_CHECKED_IN', message: 'Worker has not checked in' };
+        }
+        if (providedOtp) {
+          if (!shiftRes.rows[0].checkout_otp || shiftRes.rows[0].checkout_otp !== providedOtp) {
+            return { ok: false as const, status: 400, error: 'INVALID_CHECKOUT_OTP', message: 'Invalid 6-digit check-out OTP' };
+          }
+        } else if (providedQr) {
+          const qrCheck = verifyCheckinQrPayload({
+            rawPayload: providedQr,
+            secret: config.jwtSecret,
+            expectedJobId: jobId,
+            workerId,
+            nonce: shiftRes.rows[0].checkin_nonce
+          });
+          if (!qrCheck.valid) {
+            return { ok: false as const, status: 400, error: 'INVALID_CHECKOUT_QR', message: qrCheck.reason };
+          }
         }
 
         const actualMinutes = shiftRes.rows[0].elapsed_minutes;
@@ -536,8 +633,8 @@ export async function registerShiftRoutes(
     }
   );
 
-  // POST /v1/jobs/:id/approve (poster approves time card; releases escrow to worker, fee, and poster refund)
-  app.post<{ Params: { id: string } }>(
+  // POST /v1/jobs/:id/approve (poster approves time card; supports release_full=true for early completion)
+  app.post<{ Params: { id: string }; Body?: { release_full?: boolean } }>(
     '/jobs/:id/approve',
     {
       preHandler: [authenticate],
@@ -560,6 +657,7 @@ export async function registerShiftRoutes(
 
       const posterId = req.user.sub;
       const jobId = req.params.id;
+      const releaseFull = Boolean(req.body?.release_full);
 
       return runIdempotentTransaction(
         pool,
@@ -617,9 +715,16 @@ export async function registerShiftRoutes(
           }
 
           const shift = shiftRes.rows[0];
-          const workerPayoutPaise = Number(shift.worker_payout_paise);
-          const platformFeePaise = Number(shift.platform_fee_paise);
-          const posterRefundPaise = Number(shift.poster_refund_paise);
+          let workerPayoutPaise = Number(shift.worker_payout_paise);
+          let platformFeePaise = Number(shift.platform_fee_paise);
+          let posterRefundPaise = Number(shift.poster_refund_paise);
+
+          if (releaseFull) {
+            const fullEscrow = Number(job.hourly_rate_paise) * job.hours;
+            platformFeePaise = Math.floor((fullEscrow * 500) / 10000);
+            workerPayoutPaise = fullEscrow - platformFeePaise;
+            posterRefundPaise = 0;
+          }
           const totalEscrowDebit = workerPayoutPaise + platformFeePaise + posterRefundPaise;
 
           const txnId = crypto.randomUUID();
